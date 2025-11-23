@@ -6,10 +6,21 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Use large memory model to avoid relocation overflows in large static binaries
-# The -mcmodel=large is needed for static linking all CUDA libraries which creates a huge binary
-add_compile_options(-mcmodel=large)
-add_link_options(-mcmodel=large)
+# ============================================================================
+# Linking Configuration
+# ============================================================================
+# Choose linking mode: SHARED (dynamic, fast iteration) or STATIC (portable, production)
+set(LIBTORCH_LINK_TYPE "SHARED" CACHE STRING "LibTorch linking type (SHARED or STATIC)")
+set_property(CACHE LIBTORCH_LINK_TYPE PROPERTY STRINGS "SHARED" "STATIC")
+
+if(NOT LIBTORCH_LINK_TYPE MATCHES "^(SHARED|STATIC)$")
+    message(FATAL_ERROR "LIBTORCH_LINK_TYPE must be either SHARED or STATIC, got: ${LIBTORCH_LINK_TYPE}")
+endif()
+
+message(STATUS "LibTorch linking mode: ${LIBTORCH_LINK_TYPE}")
+
+# Include linking configuration module
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/linking.cmake)
 
 
 # Build type
@@ -22,29 +33,47 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release")
     # Speed optimization: -O3 for maximum performance
     # Removed -march=native to allow cross-compilation and generic builds
     set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3")
-    # Size reduction: strip symbols and remove unused sections
-    set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -ffunction-sections -fdata-sections")
-    # Static linking for C++ runtime and GCC support
-    set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -static-libgcc -static-libstdc++")
-    set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--gc-sections -Wl,--strip-all")
+    
+    # For static builds: additional optimizations for size reduction
+    if(LIBTORCH_LINK_TYPE STREQUAL "STATIC")
+        set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -ffunction-sections -fdata-sections")
+    endif()
 elseif(CMAKE_BUILD_TYPE STREQUAL "MinSizeRel")
     # Minimum size optimization
-    set(CMAKE_CXX_FLAGS_MINSIZEREL "${CMAKE_CXX_FLAGS_MINSIZEREL} -Os -ffunction-sections -fdata-sections")
-    # Static linking for C++ runtime and GCC support
-    set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -static-libgcc -static-libstdc++")
-    set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--gc-sections -Wl,--strip-all")
+    set(CMAKE_CXX_FLAGS_MINSIZEREL "${CMAKE_CXX_FLAGS_MINSIZEREL} -Os")
+    
+    if(LIBTORCH_LINK_TYPE STREQUAL "STATIC")
+        set(CMAKE_CXX_FLAGS_MINSIZEREL "${CMAKE_CXX_FLAGS_MINSIZEREL} -ffunction-sections -fdata-sections")
+    endif()
 endif()
 
-# PyTorch build options - Minimal CPU-only build (override with -DUSE_CUDA=ON for CUDA builds)
-set(BUILD_SHARED_LIBS OFF CACHE BOOL "Build shared libraries" FORCE)
+# ============================================================================
+# PyTorch Build Configuration
+# ============================================================================
+# Configure LibTorch to build as shared or static libraries
+if(LIBTORCH_LINK_TYPE STREQUAL "SHARED")
+    set(BUILD_SHARED_LIBS ON CACHE BOOL "Build shared libraries" FORCE)
+elseif(LIBTORCH_LINK_TYPE STREQUAL "STATIC")
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "Build shared libraries" FORCE)
+endif()
 
-# Disable PyTorch's automatic NUMA detection to prevent dynamic linking
-set(USE_NUMA OFF CACHE BOOL "Disable PyTorch NUMA detection" FORCE)
+# NUMA support: disable for static builds to prevent dynamic linking issues
+if(LIBTORCH_LINK_TYPE STREQUAL "STATIC")
+    set(USE_NUMA OFF CACHE BOOL "Disable PyTorch NUMA detection for static linking" FORCE)
+else()
+    # For dynamic builds, NUMA can be used if available
+    set(USE_NUMA ON CACHE BOOL "Enable PyTorch NUMA detection for dynamic linking" FORCE)
+endif()
 
 # CUDA support (can be enabled via -DUSE_CUDA=ON)
 option(USE_CUDA "Use CUDA" OFF)
 if(USE_CUDA)
-    message(STATUS "CUDA support enabled with static linking")
+    if(LIBTORCH_LINK_TYPE STREQUAL "STATIC")
+        message(STATUS "CUDA support enabled with static linking")
+    else()
+        message(STATUS "CUDA support enabled with dynamic linking")
+    endif()
+    
     set(USE_CUDNN ON CACHE BOOL "Use CUDNN" FORCE)
     # Restrict to Volta (7.0) and Ampere (8.0, 8.6) architectures to reduce build time and size
     set(TORCH_CUDA_ARCH_LIST "7.0;8.0;8.6" CACHE STRING "CUDA architectures" FORCE)
@@ -52,11 +81,18 @@ if(USE_CUDA)
     set(USE_FLASH_ATTENTION OFF CACHE BOOL "Use Flash Attention" FORCE)
     set(USE_MEM_EFF_ATTENTION OFF CACHE BOOL "Use Memory Efficient Attention" FORCE)
     
-    # Enable static linking of CUDA libraries
-    set(CUDA_USE_STATIC_CUDA_RUNTIME ON CACHE BOOL "Use static CUDA runtime" FORCE)
-    set(CAFFE2_STATIC_LINK_CUDA ON CACHE BOOL "Statically link CUDA" FORCE)
-    set(CAFFE2_USE_CUDNN ON CACHE BOOL "Use cuDNN" FORCE)
-    set(USE_STATIC_CUDNN ON CACHE BOOL "Use static cuDNN" FORCE)
+    # CUDA linking mode depends on LIBTORCH_LINK_TYPE
+    if(LIBTORCH_LINK_TYPE STREQUAL "STATIC")
+        set(CUDA_USE_STATIC_CUDA_RUNTIME ON CACHE BOOL "Use static CUDA runtime" FORCE)
+        set(CAFFE2_STATIC_LINK_CUDA ON CACHE BOOL "Statically link CUDA" FORCE)
+        set(CAFFE2_USE_CUDNN ON CACHE BOOL "Use cuDNN" FORCE)
+        set(USE_STATIC_CUDNN ON CACHE BOOL "Use static cuDNN" FORCE)
+    else()
+        set(CUDA_USE_STATIC_CUDA_RUNTIME OFF CACHE BOOL "Use dynamic CUDA runtime" FORCE)
+        set(CAFFE2_STATIC_LINK_CUDA OFF CACHE BOOL "Dynamically link CUDA" FORCE)
+        set(CAFFE2_USE_CUDNN ON CACHE BOOL "Use cuDNN" FORCE)
+        set(USE_STATIC_CUDNN OFF CACHE BOOL "Use dynamic cuDNN" FORCE)
+    endif()
 else()
     set(USE_CUDA OFF CACHE BOOL "Use CUDA" FORCE)
     set(USE_CUDNN OFF CACHE BOOL "Use CUDNN" FORCE)
@@ -89,86 +125,11 @@ set(ATEN_NO_TEST ON CACHE BOOL "Disable ATen tests" FORCE)
 # This is required when AVX2 is enabled by the compiler (e.g. -march=native or default)
 add_definitions(-DCAFFE2_PERF_WITH_AVX2)
 
-
-# Initialize list for external static libraries
-set(EXT_STATIC_LIBS "")
-
-# For CUDA builds, find static libraries BEFORE adding PyTorch subdirectory
-# This allows us to pass these variables to the PyTorch build system
-if(USE_CUDA)
-    # Find CUDA toolkit to get library paths
-    find_package(CUDAToolkit REQUIRED)
-    
-    # Define CUDA libraries to find (automatically adds _static suffix except for special cases)
-    set(CUDA_STATIC_LIBS
-        "cudart"
-        "culibos"
-        "cudnn_ops"
-        "cudnn_cnn"
-        "cudnn_engines_runtime_compiled"
-        "cudnn_engines_precompiled"
-        "cublas"
-        "cublasLt"
-        "cusparse"
-        "cufft"
-        "curand"
-        "cusolver"
-        "cusolver_lapack"
-        "cusolver_metis"
-        "nvJitLink"
-    )
-    
-    # Start linker group to resolve circular dependencies between static libraries
-    list(APPEND EXT_STATIC_LIBS "-Wl,--start-group")
-    
-    # Find all libraries (force static by specifying .a extension)
-    foreach(LIBNAME ${CUDA_STATIC_LIBS})
-        # Most libraries have _static suffix, except culibos which is already static
-        if(LIBNAME STREQUAL "culibos")
-            set(LIBNAME_FULL "${LIBNAME}")
-        else()
-            set(LIBNAME_FULL "${LIBNAME}_static")
-        endif()
-        
-        # Set search hints - cuDNN may be in /usr/lib/x86_64-linux-gnu
-        set(LIB_HINTS ${CUDAToolkit_LIBRARY_DIR})
-        if(LIBNAME_FULL MATCHES "^cudnn")
-            list(APPEND LIB_HINTS /usr/lib/x86_64-linux-gnu)
-        endif()
-
-        # Search for the .a file explicitly to ensure we get static version
-        find_library(${LIBNAME_FULL} NAMES lib${LIBNAME_FULL}.a HINTS ${LIB_HINTS})
-        
-        # Add library if found
-        if(${LIBNAME_FULL})
-            list(APPEND EXT_STATIC_LIBS ${${LIBNAME_FULL}})
-            message(STATUS "Static link: ${LIBNAME_FULL}")
-        endif()
-    endforeach()
-    
-    # End linker group
-    list(APPEND EXT_STATIC_LIBS "-Wl,--end-group")
-
-    
-    # Find zlib and nvrtc (needed by cuDNN graph) and add to CUDA static libs
-    find_library(ZLIB_STATIC_LIB libz.a)
-    if(ZLIB_STATIC_LIB)
-        message(STATUS "Found static zlib: ${ZLIB_STATIC_LIB}")
-        list(APPEND EXT_STATIC_LIBS ${ZLIB_STATIC_LIB})
-    endif()
-    
-    find_library(NVRTC_LIB libnvrtc.so PATHS ${CUDA_TOOLKIT_ROOT_DIR}/lib64 /usr/local/cuda/lib64)
-    if(NVRTC_LIB)
-        message(STATUS "Found nvrtc: ${NVRTC_LIB}")
-        list(APPEND EXT_STATIC_LIBS ${NVRTC_LIB})
-    endif()
-    
-    # Enable static linking of CUDA libraries
-    set(CUDA_USE_STATIC_CUDA_RUNTIME ON CACHE BOOL "Use static CUDA runtime" FORCE)
-    set(CAFFE2_STATIC_LINK_CUDA ON CACHE BOOL "Statically link CUDA" FORCE)
-    set(CAFFE2_USE_CUDNN ON CACHE BOOL "Use cuDNN" FORCE)
-    set(USE_STATIC_CUDNN ON CACHE BOOL "Use static cuDNN" FORCE)
-endif()
+# ============================================================================
+# CUDA Static Library Configuration (for static builds only)
+# ============================================================================
+# For CUDA static builds, find static libraries BEFORE adding PyTorch subdirectory
+configure_cuda_static_libraries()
 
 # Add PyTorch source directory
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/libs/pytorch)
@@ -234,40 +195,18 @@ target_include_directories(libtorch-starter PRIVATE
     ${CMAKE_BINARY_DIR}/torch  # For generated headers like cmake_macros.h
 )
 
-# Find and link static libnuma BEFORE linking torch to ensure proper link order
-find_library(NUMA_STATIC_LIB NAMES libnuma.a PATHS /usr/lib/x86_64-linux-gnu /usr/lib64 /usr/lib)
-if(NUMA_STATIC_LIB)
-    message(STATUS "Found static libnuma: ${NUMA_STATIC_LIB}")
-else()
-    message(FATAL_ERROR "Static libnuma not found. Install with: sudo apt install libnuma-dev")
-endif()
-
-# Link against LibTorch (static)
+# Link against LibTorch
 target_link_libraries(libtorch-starter PRIVATE torch)
 
-# Link static CUDA libraries found earlier
-if(EXT_STATIC_LIBS)
-    list(APPEND EXT_STATIC_LIBS dl)  # dynamic linking loader
+# Link static CUDA libraries (for static builds only)
+if(USE_CUDA AND LIBTORCH_LINK_TYPE STREQUAL "STATIC" AND EXT_STATIC_LIBS)
     target_link_libraries(libtorch-starter PRIVATE ${EXT_STATIC_LIBS})
 endif()
 
-# Link static libnuma AFTER torch to override PyTorch's dynamic version
-target_link_libraries(libtorch-starter PRIVATE ${NUMA_STATIC_LIB})
-
-# Set output directory and link flags
+# Set output directory
 set_target_properties(libtorch-starter PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
-    LINK_FLAGS "-Wl,--gc-sections -Wl,--strip-all -no-pie -Wl,--no-relax"
 )
 
-# Override PyTorch's dynamic linking with static versions
-# This removes the dynamic gcc_s and uses static version
-target_link_options(libtorch-starter PRIVATE 
-    "-static-libgcc"
-    "-static-libstdc++"
-    "LINKER:--push-state,--as-needed"
-    "LINKER:--static"
-    "LINKER:-lgcc"
-    "LINKER:-lgcc_eh"  
-    "LINKER:--pop-state"
-)
+# Apply linking configuration (static or dynamic)
+configure_libtorch_linking(libtorch-starter)
